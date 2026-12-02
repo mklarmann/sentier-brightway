@@ -72,12 +72,13 @@ LOCATION_ALIASES = MappingProxyType(
         "RER without CH": "Europe without Switzerland",
     }
 )
-# A location our registry may spell another way than BAFU's release does -> the release's
-# spelling, for the join only (the output keeps ours). A patched copy of the release writes
-# ``EURwoCH`` for ``Europe without Switzerland``: BAFU's own code for it is longer than the
-# seven characters EcoSpold 1 allows for a location, and the import fix ``location-codes``
-# of sentier-bafu's patch tool shortens it.
-OWN_LOCATION_SPELLINGS = MappingProxyType({"EURwoCH": "Europe without Switzerland"})
+# ``align(own_spellings=...)``: a location our registry may spell another way than BAFU's
+# release does -> the release's spelling, for the join only (the output keeps ours). The
+# caller that knows the other spelling fills it: a patched copy of the release written by
+# sentier-bafu's patch tool has ``EURwoCH`` for ``Europe without Switzerland``, because
+# BAFU's own code is longer than the seven characters EcoSpold 1 allows for a location and
+# the tool's import fix ``location-codes`` shortens it. This package knows no spelling.
+NO_OWN_SPELLINGS: Mapping[str, str] = MappingProxyType({})
 JOIN_LOCATION = "_join_location"
 
 
@@ -97,7 +98,7 @@ class Aligned:
     unmatched_ref: tuple[tuple[str, str], ...]  # (name, location) of reference rows unused
     unit_skipped: Mapping[tuple[str, str], int]  # (our unit, table unit) -> count
     aliased_ref: int = 0  # reference rows whose location went through LOCATION_ALIASES
-    respelled_ours: int = 0  # our rows joined through OWN_LOCATION_SPELLINGS
+    respelled_ours: int = 0  # our rows joined through ``own_spellings``
 
 
 @dataclass(frozen=True)
@@ -197,13 +198,18 @@ def _normalise_reference(reference: pd.DataFrame, shorts: list[str]) -> tuple[pd
 
 
 def align(
-    scores: pd.DataFrame, reference: pd.DataFrame, categories: tuple[Category, ...]
+    scores: pd.DataFrame,
+    reference: pd.DataFrame,
+    categories: tuple[Category, ...],
+    own_spellings: Mapping[str, str] = NO_OWN_SPELLINGS,
 ) -> Aligned:
     """Left-join ``reference`` onto ``scores`` by (name, location) and convert our scores to
     the table's unit. Names are stripped on both sides and the reference's locations go
     through ``LOCATION_ALIASES`` before the join. Ours stay as in the registry; a location
-    in ``OWN_LOCATION_SPELLINGS`` is joined under the release's spelling. Codes must
-    be unique (downstream writers look rows up by code). Rows
+    in ``own_spellings`` (ours -> the release's, empty by default) is joined under the
+    release's spelling. Codes must be unique (downstream writers look rows up by code), and
+    so must (name, location) once respelled: two of our rows would otherwise take the same
+    reference row without a word. Rows
     resolve to ``mapped``, ``unmatched`` (no reference row) or ``unit_skipped`` (reference
     found but no conversion known); ``<short>_ours`` is NaN unless mapped. The reference's
     ``sector`` column rides along (``UNSPECIFIED_SECTOR`` when the reference has none, NaN
@@ -215,12 +221,22 @@ def align(
         dupes = sorted(scores["code"][scores["code"].duplicated()].astype(str))[:5]
         raise ValueError(f"duplicate codes in scores: {dupes}")
     ref, aliased = _normalise_reference(reference, shorts)
-    join_location = scores["location"].map(lambda loc: OWN_LOCATION_SPELLINGS.get(loc, loc))
+    join_location = scores["location"].map(lambda loc: own_spellings.get(loc, loc))
     respelled = int((join_location != scores["location"]).sum())
     ours = scores[[*META_COLUMNS, *shorts]].assign(
         name=scores["name"].str.strip(), **{JOIN_LOCATION: join_location}
     )
     join = ["name", JOIN_LOCATION]
+    doubled = ours.duplicated(subset=join, keep=False)
+    if doubled.any():
+        rows = ours.loc[doubled, ["code", "name", "location", JOIN_LOCATION]]
+        pairs = sorted(
+            f"{code} ({name}, {loc} -> {joined})" if loc != joined else f"{code} ({name}, {loc})"
+            for code, name, loc, joined in rows.itertuples(index=False, name=None)
+        )[:6]
+        raise ValueError(
+            f"two or more rows of scores share (name, location) once respelled: {pairs}"
+        )
     try:
         merged = ours.merge(
             ref.rename(columns={"location": JOIN_LOCATION}),

@@ -229,7 +229,8 @@ def test_align_joins_a_patched_copys_spelling_of_a_location():
     reference = _reference().assign(
         location=["RER without CH", "Europe without Switzerland", "EURwoCH"]
     )
-    aligned = cmp.align(scores, reference, CATS)
+    spellings = {"EURwoCH": "Europe without Switzerland"}
+    aligned = cmp.align(scores, reference, CATS, own_spellings=spellings)
     assert aligned.frame["resolution"].tolist() == ["mapped", "mapped", "unmatched"]
     assert aligned.frame["location"].tolist() == ["EURwoCH", "EURwoCH", "GLO"]
     assert cmp.JOIN_LOCATION not in aligned.frame.columns
@@ -237,8 +238,32 @@ def test_align_joins_a_patched_copys_spelling_of_a_location():
     # a reference row that is used is not reported as unused; the third one is
     assert aligned.unmatched_ref == (("Other", "EURwoCH"),)
     # without the patched spelling nothing is counted
-    plain = cmp.align(_scores(), _reference(), CATS)
+    plain = cmp.align(_scores(), _reference(), CATS, own_spellings=spellings)
     assert plain.respelled_ours == 0
+    # the package knows no spelling of its own: unless the caller gives one, nothing joins
+    unspelled = cmp.align(scores, reference, CATS)
+    assert unspelled.frame["resolution"].tolist() == ["unmatched", "unmatched", "unmatched"]
+    assert unspelled.respelled_ours == 0
+
+
+def test_align_rejects_two_of_our_rows_on_one_join_key():
+    """Both spellings of one dataset in a frame would take the same reference row without
+    a word (the join allows many to one): it is refused, as duplicate codes are."""
+    scores = _scores().assign(
+        name=[LOW, LOW, "Widget"], location=["EURwoCH", "Europe without Switzerland", "GLO"]
+    )
+    reference = _reference().assign(location=["RER without CH", "CH", "DE"])
+    spellings = {"EURwoCH": "Europe without Switzerland"}
+    with pytest.raises(ValueError, match="share \\(name, location\\) once respelled") as err:
+        cmp.align(scores, reference, CATS, own_spellings=spellings)
+    assert f"{P1} ({LOW}, EURwoCH -> Europe without Switzerland)" in str(err.value)
+    assert f"{P2} ({LOW}, Europe without Switzerland)" in str(err.value)
+    # the same rows under one spelling each and no respelling: two different keys
+    assert len(cmp.align(scores, reference, CATS).frame) == 3
+    # names are stripped before the check, as before the join
+    twice = _scores().assign(name=[LOW, LOW + " ", "Widget"])
+    with pytest.raises(ValueError, match="once respelled"):
+        cmp.align(twice, _reference(), CATS)
 
 
 def test_align_applies_reference_location_aliases():
